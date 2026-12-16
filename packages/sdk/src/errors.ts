@@ -14,6 +14,7 @@ export const API_ERROR_CODES = [
   "disabled",
   "invalid_request",
   "not_found",
+  "conflict",
   "plan_limit",
   "pro_required",
   "rate_limited",
@@ -27,6 +28,7 @@ export const ERROR_STATUS: Record<ApiErrorCode, number> = {
   disabled: 503,
   invalid_request: 400,
   not_found: 404,
+  conflict: 409,
   plan_limit: 402,
   pro_required: 402,
   rate_limited: 429,
@@ -118,6 +120,74 @@ export async function errorFromResponse(res: Response): Promise<LinkPilotApiErro
     message,
     upgradeUrl: envelope?.upgrade_url,
     retryAfterSeconds,
+    body,
+  });
+}
+
+/**
+ * An error from the reveal endpoint (`secret-reveal`), which is not part of
+ * API v1 and answers in its own shape: `{ "error": "<message>", "code": "<code>" }`.
+ *
+ * Codes worth branching on: `verification_required` (call
+ * `secrets.verifyStart`), `recipient_not_allowed`, `wrong_code` (see
+ * `attemptsLeft`), `code_expired`, `passphrase_required`, `wrong_passphrase`,
+ * `burned`, `expired`, `revoked`, `not_found`, `rate_limited`.
+ */
+export class SecretRevealError extends Error {
+  readonly code: string;
+  readonly status: number;
+  /** On `wrong_code`: how many more codes can be tried for this challenge. */
+  readonly attemptsLeft?: number;
+  readonly retryAfterSeconds?: number;
+  readonly body?: unknown;
+
+  constructor(args: {
+    code: string;
+    status: number;
+    message: string;
+    attemptsLeft?: number;
+    retryAfterSeconds?: number;
+    body?: unknown;
+  }) {
+    super(args.message);
+    this.name = "SecretRevealError";
+    this.code = args.code;
+    this.status = args.status;
+    this.attemptsLeft = args.attemptsLeft;
+    this.retryAfterSeconds = args.retryAfterSeconds;
+    this.body = args.body;
+  }
+
+  /** The sender limited this secret to an address or domain; prove one first. */
+  get needsVerification(): boolean {
+    return this.code === "verification_required";
+  }
+
+  /** The secret is gone for good: viewed, expired, revoked or never existed. */
+  get isGone(): boolean {
+    return ["burned", "expired", "revoked", "not_found", "quarantined"].includes(this.code);
+  }
+}
+
+export async function revealErrorFromResponse(res: Response): Promise<SecretRevealError> {
+  let body: unknown;
+  try {
+    const raw = await res.text();
+    body = raw ? JSON.parse(raw) : undefined;
+  } catch {
+    body = undefined;
+  }
+  const b = (body ?? {}) as { error?: unknown; code?: unknown; attempts_left?: unknown };
+  const code = typeof b.code === "string" ? b.code : "unknown_error";
+  const message =
+    typeof b.error === "string" && b.error ? b.error : `LinkPilot reveal endpoint returned HTTP ${res.status}`;
+  const retryAfter = res.headers.get("retry-after");
+  return new SecretRevealError({
+    code,
+    status: res.status,
+    message,
+    attemptsLeft: typeof b.attempts_left === "number" ? b.attempts_left : undefined,
+    retryAfterSeconds: retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined,
     body,
   });
 }

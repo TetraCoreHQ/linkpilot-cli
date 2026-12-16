@@ -10,20 +10,48 @@
  */
 
 import {
+  decryptPayload,
   encryptPayload,
+  readFragmentKey,
   withKeyFragment,
   ENC_VERSION_V1,
+  SecretCryptoError,
   type EncryptResult,
 } from "./crypto.js";
-import { errorFromResponse, LinkPilotApiError } from "./errors.js";
+import {
+  errorFromResponse,
+  revealErrorFromResponse,
+  LinkPilotApiError,
+  SecretRevealError,
+} from "./errors.js";
+import {
+  buildTemplatePayload,
+  isSecretTemplateId,
+  parseTemplatePayload,
+  SECRET_TEMPLATE_IDS,
+  type FieldValues,
+  type ParsedTemplate,
+  type SecretTemplateId,
+} from "./templates.js";
 
 export const DEFAULT_BASE_URL = "https://khiydxamyihofmtmgvjz.supabase.co/functions/v1/api-v1";
+/** The endpoint the reveal page itself calls. Not part of API v1, and it takes no API key. */
+export const DEFAULT_REVEAL_URL = "https://khiydxamyihofmtmgvjz.supabase.co/functions/v1/secret-reveal";
 export const API_KEY_PREFIX = "lp_live_";
+/** The API's upper bound for `maxViews`. */
+export const MAX_VIEWS_LIMIT = 10;
+/** Header that carries the token from `secrets.verifyCode` to `secrets.reveal`. */
+export const VERIFICATION_HEADER = "x-linkpilot-verification";
 
 export interface ClientOptions {
   /** `lp_live_…`, from https://uselinkpilot.com/app/api-keys. Omit for public routes only. */
   apiKey?: string;
   baseUrl?: string;
+  /**
+   * The reveal endpoint. Defaults to the `secret-reveal` function next to
+   * `baseUrl` when `baseUrl` ends in `/api-v1`, else `DEFAULT_REVEAL_URL`.
+   */
+  revealUrl?: string;
   /** Defaults to the global `fetch`. Injectable for tests and proxies. */
   fetch?: typeof globalThis.fetch;
   /** Per-request timeout in ms. Default 20000. */
@@ -61,11 +89,73 @@ export interface Link {
   short_url: string;
   url: string;
   slug: string;
+  /** Custom domain hostname, or null on shrd.link. */
+  domain?: string | null;
   title: string | null;
   tags: string[];
+  /** `active` or `paused` (and `expired` for a link past its expiry). */
+  status?: string;
   total_clicks: number;
   expires_at: string | null;
+  /** Scheduled go-live time; null when the link is live. */
+  start_at?: string | null;
   created_at: string;
+}
+
+export interface CreateLinkInput {
+  url: string;
+  slug?: string;
+  domain?: string;
+  title?: string;
+  tags?: string[];
+}
+
+/** `PUT /links/{slug}`. The slug goes in the path, never in the body. */
+export interface UpsertLinkInput {
+  url: string;
+  /** Hostname of a verified custom domain. Omit for shrd.link. */
+  domain?: string;
+  /** Omitted on an update = unchanged. */
+  title?: string;
+  /** Omitted on an update = unchanged. */
+  tags?: string[];
+}
+
+export interface UpsertLinkResult {
+  link: Link;
+  /** True for 201 (the link was created), false for 200 (it existed). */
+  created: boolean;
+  /** True when the API returned the stored response for a repeated Idempotency-Key. */
+  replayed: boolean;
+}
+
+/** `PATCH /links/{id}`. Only the fields you set change; at least one is required. */
+export interface UpdateLinkInput {
+  url?: string;
+  /** null clears the title. */
+  title?: string | null;
+  /** Replaces the tags; [] clears them. */
+  tags?: string[];
+  /** A paused link stops redirecting until it is active again. */
+  status?: "active" | "paused";
+  /** When the link stops working; null removes the expiry. */
+  expiresAt?: string | Date | null;
+  /**
+   * When the link goes live; before it, visitors see a holding page instead
+   * of the redirect. null makes it live now. The API accepts this field only
+   * on `PATCH`, so it is not on `create` or `upsert`.
+   */
+  startAt?: string | Date | null;
+}
+
+export interface WriteOptions {
+  /**
+   * Sent as `Idempotency-Key`. A repeat with the same key, method, path and
+   * body within 24 hours gets the stored response instead of writing again.
+   * The same key with a different body is `409 conflict`. 1-255 visible ASCII
+   * characters; a UUID per logical request is the usual choice.
+   */
+  idempotencyKey?: string;
 }
 
 export interface SecretSummary {
@@ -75,8 +165,13 @@ export interface SecretSummary {
   expires_at: string | null;
   burn_after_read: boolean;
   burn_after_views: number | null;
+  /** The view limit (null for none). Same value as `burn_after_views`. */
+  max_views?: number | null;
+  /** Reveals so far. Same value as `view_count`. */
+  views_used?: number;
   view_count: number;
   passphrase_protected: boolean;
+  template?: string | null;
   created_at: string;
 }
 
@@ -90,11 +185,28 @@ export interface CreatedSecret {
   fragmentKey: string;
   expiresAt: string | null;
   burnAfterRead: boolean;
+  /** Reveals before the secret is destroyed; null for no view limit. */
+  maxViews: number | null;
+  viewsUsed: number;
+  /** The template id, when the secret was created from one. */
+  template: SecretTemplateId | null;
 }
 
 export interface CreateSecretInput {
-  /** Plaintext. Encrypted here; never sent. */
-  secret: string;
+  /**
+   * Plaintext. Encrypted here; never sent. Leave it out when you pass
+   * `template` and `fields` instead.
+   */
+  secret?: string;
+  /**
+   * A credential template id (see `SECRET_TEMPLATES`). Sent in clear as a
+   * label so the dashboard can name the secret's kind. With `fields`, the SDK
+   * builds the plaintext for you; with `secret`, the secret must already be a
+   * payload for this template (see `buildTemplatePayload`).
+   */
+  template?: SecretTemplateId;
+  /** The template's field values. Encrypted with the rest; never sent in clear. */
+  fields?: FieldValues;
   /**
    * Pro and above. Mixed into the key AND sent as a salted verifier
    * (`passphrase_hash`, the `v2.` shape in `crypto.ts`) so the server can
@@ -109,7 +221,78 @@ export interface CreateSecretInput {
    */
   passphrase?: string;
   ttlSeconds?: number;
+  /**
+   * Reveals before the secret is destroyed, 1 to 10. `null` or `"unlimited"`
+   * keeps it readable until it expires or is revoked. Server default: 1.
+   */
+  maxViews?: number | null | "unlimited";
+  /**
+   * Older alias for `maxViews`: true means one view, false means no view
+   * limit. If you send both they must agree, or the SDK throws before any
+   * request is made.
+   */
   burnAfterRead?: boolean;
+}
+
+/** What `GET` on the reveal endpoint says about a secret, without spending a view. */
+export interface SecretStatus {
+  /** `active`, `burned`, `expired` or `revoked`. */
+  status: string;
+  needsPassphrase: boolean;
+  /** 1 for client-side encrypted secrets, 0 for legacy plaintext ones. */
+  encVersion: number;
+  /** null when there is no view limit. */
+  viewsRemaining: number | null;
+  /** True when the sender limited the secret to an address or a domain. */
+  requiresVerification: boolean;
+  /** A masked form of the rule, such as `a•••@c•••.com`. The rule itself is never sent. */
+  verificationHint: string | null;
+  secretType?: string;
+  isAnonymous?: boolean;
+}
+
+export interface VerificationStarted {
+  /** Pass to `verifyCode` with the code from the email. */
+  challengeId: string;
+  /** Seconds the code is valid for. */
+  expiresIn: number;
+  maxAttempts: number;
+}
+
+export interface VerificationResult {
+  /** Pass to `reveal` as `verification`. Bound to this secret. */
+  verificationToken: string;
+  /** Seconds the token is valid for. */
+  expiresIn: number;
+}
+
+export interface RevealOptions {
+  /** Needed when the secret has one. Checked by the server, then mixed into the key. */
+  passphrase?: string;
+  /** The token from `verifyCode`, for a secret limited to certain recipients. */
+  verification?: string;
+  /** The key, when it is not in the URL's `#k=` fragment. */
+  fragmentKey?: string;
+}
+
+export interface RevealedAttachment {
+  id: string;
+  file_name: string;
+  mime_type: string | null;
+  file_size: number | null;
+  enc_version?: number;
+}
+
+export interface RevealedSecret {
+  /** The decrypted plaintext. For a templated secret, the v2 JSON payload. */
+  text: string;
+  /** The parsed fields when the plaintext is a template payload, else null. */
+  template: ParsedTemplate | null;
+  /** True when this view destroyed the secret. */
+  isFinalView: boolean;
+  viewsRemaining: number | null;
+  /** Metadata only. The SDK does not download attachments. */
+  attachments: RevealedAttachment[];
 }
 
 export interface Paged<T> {
@@ -117,9 +300,73 @@ export interface Paged<T> {
   next_cursor: string | null;
 }
 
+
+const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,255}$/;
+const REVEAL_SLUG_RE = /^[a-z0-9_-]{1,100}$/i;
+
+function checkIdempotencyKey(key: string | undefined): void {
+  if (key !== undefined && !IDEMPOTENCY_KEY_RE.test(key)) {
+    throw new Error("idempotencyKey must be 1 to 255 visible ASCII characters (no spaces).");
+  }
+}
+
+function isoOrNull(v: string | Date | null): string | null {
+  if (v === null) return null;
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) throw new Error("Invalid date.");
+    return v.toISOString();
+  }
+  return v;
+}
+
+/**
+ * The view limit to send, or undefined to send none. Mirrors the API's rule
+ * exactly, so a conflict fails here instead of as a 400.
+ */
+export function resolveMaxViews(input: Pick<CreateSecretInput, "maxViews" | "burnAfterRead">): number | null | undefined {
+  const { maxViews, burnAfterRead } = input;
+  if (maxViews === undefined) return undefined;
+  let max: number | null;
+  if (maxViews === null || maxViews === "unlimited") max = null;
+  else if (typeof maxViews === "number" && Number.isInteger(maxViews) && maxViews >= 1 && maxViews <= MAX_VIEWS_LIMIT) {
+    max = maxViews;
+  } else {
+    throw new Error(`maxViews must be a whole number from 1 to ${MAX_VIEWS_LIMIT}, or null or "unlimited" for no view limit.`);
+  }
+  if (burnAfterRead !== undefined && burnAfterRead !== (max === 1)) {
+    throw new Error(
+      `burnAfterRead: ${burnAfterRead} conflicts with maxViews: ${max === null ? "unlimited" : max}. ` +
+        "burnAfterRead: true means maxViews: 1 and false means no view limit. Send only maxViews.",
+    );
+  }
+  return max;
+}
+
+/** The slug and (if present) the key from a share URL, or a bare slug. */
+export function parseShareUrl(shareUrlOrSlug: string): { slug: string; fragmentKey: string | null } {
+  const raw = shareUrlOrSlug.trim();
+  let slug = raw;
+  let fragmentKey: string | null = null;
+  if (raw.includes("://")) {
+    let u: URL;
+    try {
+      u = new URL(raw);
+    } catch {
+      throw new Error("That is not a valid secret link.");
+    }
+    fragmentKey = readFragmentKey(u.hash);
+    const parts = u.pathname.split("/").filter(Boolean);
+    const s = parts.indexOf("s");
+    slug = s >= 0 && parts[s + 1] ? parts[s + 1] : (parts[parts.length - 1] ?? "");
+  }
+  if (!REVEAL_SLUG_RE.test(slug)) throw new Error("That is not a valid secret link.");
+  return { slug, fragmentKey };
+}
+
 export class LinkPilot {
   readonly #apiKey?: string;
   readonly #baseUrl: string;
+  readonly #revealUrl: string;
   readonly #fetch: typeof globalThis.fetch;
   readonly #timeoutMs: number;
   readonly #userAgent: string;
@@ -131,6 +378,12 @@ export class LinkPilot {
     }
     this.#apiKey = options.apiKey;
     this.#baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.#revealUrl = (
+      options.revealUrl ??
+      (options.baseUrl !== undefined && /\/api-v1$/.test(this.#baseUrl)
+        ? this.#baseUrl.replace(/\/api-v1$/, "/secret-reveal")
+        : DEFAULT_REVEAL_URL)
+    ).replace(/\/+$/, "");
     // Never store the global fetch itself: calling it later as `this.#fetch()`
     // invokes it with the client as `this`, and Cloudflare Workers reject that
     // ("Illegal invocation: incorrect `this` reference") while Node lets it
@@ -141,31 +394,19 @@ export class LinkPilot {
     this.#userAgent = options.userAgent ?? "@uselinkpilot/sdk";
   }
 
-  async #request<T>(
+  async #send(
     method: string,
-    path: string,
-    opts: { body?: unknown; query?: Record<string, string | number | undefined>; auth: boolean } = {
-      auth: true,
-    },
-  ): Promise<T> {
-    if (opts.auth && !this.#apiKey) {
-      throw new Error("This call needs an API key. Construct LinkPilot({ apiKey }).");
-    }
-
-    const url = new URL(this.#baseUrl + path);
-    for (const [k, v] of Object.entries(opts.query ?? {})) {
-      if (v !== undefined) url.searchParams.set(k, String(v));
-    }
-
-    const headers: Record<string, string> = { "User-Agent": this.#userAgent };
+    url: URL,
+    opts: { body?: unknown; auth: boolean; headers?: Record<string, string> },
+  ): Promise<Response> {
+    const headers: Record<string, string> = { "User-Agent": this.#userAgent, ...(opts.headers ?? {}) };
     if (opts.auth) headers.Authorization = `Bearer ${this.#apiKey}`;
     if (opts.body !== undefined) headers["Content-Type"] = "application/json";
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
-    let res: Response;
     try {
-      res = await this.#fetch(url.toString(), {
+      return await this.#fetch(url.toString(), {
         method,
         headers,
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
@@ -174,9 +415,53 @@ export class LinkPilot {
     } finally {
       clearTimeout(timer);
     }
+  }
 
+  async #call(
+    method: string,
+    path: string,
+    opts: {
+      body?: unknown;
+      query?: Record<string, string | number | undefined>;
+      auth: boolean;
+      headers?: Record<string, string>;
+    },
+  ): Promise<{ res: Response; data: unknown }> {
+    if (opts.auth && !this.#apiKey) {
+      throw new Error("This call needs an API key. Construct LinkPilot({ apiKey }).");
+    }
+    const url = new URL(this.#baseUrl + path);
+    for (const [k, v] of Object.entries(opts.query ?? {})) {
+      if (v !== undefined) url.searchParams.set(k, String(v));
+    }
+    const res = await this.#send(method, url, opts);
     if (!res.ok) throw await errorFromResponse(res);
-    if (res.status === 204) return undefined as T;
+    if (res.status === 204) return { res, data: undefined };
+    return { res, data: await res.json() };
+  }
+
+  async #request<T>(
+    method: string,
+    path: string,
+    opts: {
+      body?: unknown;
+      query?: Record<string, string | number | undefined>;
+      auth: boolean;
+      headers?: Record<string, string>;
+    } = { auth: true },
+  ): Promise<T> {
+    return (await this.#call(method, path, opts)).data as T;
+  }
+
+  /** The reveal endpoint: no API key is ever sent there, and its errors have their own shape. */
+  async #reveal<T>(
+    method: "GET" | "POST",
+    opts: { query?: Record<string, string>; body?: unknown; headers?: Record<string, string> },
+  ): Promise<T> {
+    const url = new URL(this.#revealUrl);
+    for (const [k, v] of Object.entries(opts.query ?? {})) url.searchParams.set(k, v);
+    const res = await this.#send(method, url, { body: opts.body, auth: false, headers: opts.headers });
+    if (!res.ok) throw await revealErrorFromResponse(res);
     return (await res.json()) as T;
   }
 
@@ -186,13 +471,56 @@ export class LinkPilot {
   }
 
   readonly links = {
-    create: (input: {
-      url: string;
-      slug?: string;
-      domain?: string;
-      title?: string;
-      tags?: string[];
-    }): Promise<Link> => this.#request<Link>("POST", "/links", { body: input, auth: true }),
+    create: (input: CreateLinkInput): Promise<Link> =>
+      this.#request<Link>("POST", "/links", { body: input, auth: true }),
+
+    /**
+     * Create the link with this slug, or update it if this workspace already
+     * has it (`PUT /links/{slug}`). The call to use for syncing links from
+     * another system or re-running an import.
+     *
+     * On shrd.link, slugs are shared by every workspace, so one another
+     * workspace uses is a `409 conflict`. Fields left out of an update keep
+     * their values.
+     */
+    upsert: async (slug: string, input: UpsertLinkInput, opts: WriteOptions = {}): Promise<UpsertLinkResult> => {
+      if ((input as unknown as Record<string, unknown>).slug !== undefined) {
+        throw new Error("The slug goes in the first argument of links.upsert, not in the body.");
+      }
+      checkIdempotencyKey(opts.idempotencyKey);
+      const body: Record<string, unknown> = { url: input.url };
+      if (input.domain !== undefined) body.domain = input.domain;
+      if (input.title !== undefined) body.title = input.title;
+      if (input.tags !== undefined) body.tags = input.tags;
+      const { res, data } = await this.#call("PUT", `/links/${encodeURIComponent(slug)}`, {
+        body,
+        auth: true,
+        headers: opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : undefined,
+      });
+      return {
+        link: data as Link,
+        created: res.status === 201,
+        replayed: res.headers.get("idempotent-replayed") === "true",
+      };
+    },
+
+    /** Change only the fields you pass (`PATCH /links/{id}`). */
+    update: async (id: string, input: UpdateLinkInput, opts: WriteOptions = {}): Promise<Link> => {
+      checkIdempotencyKey(opts.idempotencyKey);
+      const body: Record<string, unknown> = {};
+      if (input.url !== undefined) body.url = input.url;
+      if (input.title !== undefined) body.title = input.title;
+      if (input.tags !== undefined) body.tags = input.tags;
+      if (input.status !== undefined) body.status = input.status;
+      if (input.expiresAt !== undefined) body.expires_at = isoOrNull(input.expiresAt);
+      if (input.startAt !== undefined) body.start_at = isoOrNull(input.startAt);
+      if (Object.keys(body).length === 0) throw new Error("links.update needs at least one field to change.");
+      return this.#request<Link>("PATCH", `/links/${encodeURIComponent(id)}`, {
+        body,
+        auth: true,
+        headers: opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : undefined,
+      });
+    },
 
     list: (opts: { limit?: number; cursor?: string } = {}): Promise<Paged<Link>> =>
       this.#request<Paged<Link>>("GET", "/links", { query: opts, auth: true }),
@@ -211,16 +539,44 @@ export class LinkPilot {
      * The key exists only in this process until it is put in `shareUrl`.
      * There is no recovery path: if the share URL is lost the secret is gone,
      * including for LinkPilot.
+     *
+     * Every input check (view limit, alias conflict, template fields) runs
+     * before anything is encrypted or sent.
      */
     create: async (input: CreateSecretInput): Promise<CreatedSecret> => {
-      const sealed: EncryptResult = await encryptPayload(input.secret, input.passphrase);
+      const maxViews = resolveMaxViews(input);
+
+      let plaintext: string;
+      if (input.template !== undefined && !isSecretTemplateId(input.template)) {
+        throw new Error(`Unknown secret template "${String(input.template)}". Use one of: ${SECRET_TEMPLATE_IDS.join(", ")}.`);
+      }
+      if (input.fields !== undefined) {
+        if (input.template === undefined) throw new Error("fields needs a template.");
+        if (input.secret !== undefined) throw new Error("Pass either secret or fields, not both.");
+        plaintext = buildTemplatePayload(input.template, input.fields);
+      } else {
+        if (typeof input.secret !== "string") throw new Error("secrets.create needs a secret, or a template with fields.");
+        plaintext = input.secret;
+        if (input.template !== undefined) {
+          const parsed = parseTemplatePayload(plaintext);
+          if (!parsed || parsed.template !== input.template) {
+            throw new Error(
+              `template is "${input.template}" but the secret is not a payload for it. Pass fields instead, or build the secret with buildTemplatePayload.`,
+            );
+          }
+        }
+      }
+
+      const sealed: EncryptResult = await encryptPayload(plaintext, input.passphrase);
 
       const body: Record<string, unknown> = {
         ciphertext: sealed.stored,
         enc_version: ENC_VERSION_V1,
       };
       if (input.ttlSeconds !== undefined) body.ttl_seconds = input.ttlSeconds;
+      if (maxViews !== undefined) body.max_views = maxViews;
       if (input.burnAfterRead !== undefined) body.burn_after_read = input.burnAfterRead;
+      if (input.template !== undefined) body.template = input.template;
       if (sealed.passphraseVerifier !== undefined) {
         // The verifier, never the passphrase itself: it is half of the key.
         // `encryptPayload` derives it from the same NFKC form and the same
@@ -235,6 +591,9 @@ export class LinkPilot {
         secret_url: string;
         expires_at: string | null;
         burn_after_read: boolean;
+        max_views?: number | null;
+        views_used?: number;
+        template?: string;
       }>("POST", "/secrets", { body, auth: true });
 
       return {
@@ -244,6 +603,10 @@ export class LinkPilot {
         fragmentKey: sealed.fragmentKey,
         expiresAt: res.expires_at,
         burnAfterRead: res.burn_after_read,
+        // A server from before max_views answers without it.
+        maxViews: res.max_views !== undefined ? res.max_views : res.burn_after_read ? 1 : null,
+        viewsUsed: res.views_used ?? 0,
+        template: isSecretTemplateId(res.template) ? res.template : (input.template ?? null),
       };
     },
 
@@ -253,6 +616,110 @@ export class LinkPilot {
 
     revoke: (id: string): Promise<void> =>
       this.#request<void>("DELETE", `/secrets/${encodeURIComponent(id)}`, { auth: true }),
+
+    /**
+     * Look at a secret without spending a view: its status, whether it needs
+     * a passphrase, and whether the recipient must verify an email first.
+     * Takes the share URL (or just the slug). No API key needed.
+     */
+    inspect: async (shareUrlOrSlug: string): Promise<SecretStatus> => {
+      const { slug } = parseShareUrl(shareUrlOrSlug);
+      const r = await this.#reveal<{
+        status: string;
+        needs_passphrase?: boolean;
+        enc_version?: number;
+        views_remaining?: number | null;
+        requires_verification?: boolean;
+        verification_hint?: string | null;
+        secret_type?: string;
+        is_anonymous?: boolean;
+      }>("GET", { query: { slug } });
+      return {
+        status: r.status,
+        needsPassphrase: !!r.needs_passphrase,
+        encVersion: r.enc_version ?? 0,
+        viewsRemaining: r.views_remaining ?? null,
+        requiresVerification: !!r.requires_verification,
+        verificationHint: r.verification_hint ?? null,
+        secretType: r.secret_type,
+        isAnonymous: r.is_anonymous,
+      };
+    },
+
+    /**
+     * Ask for a 6-digit code at an address the sender allowed. The server
+     * checks the address against the rule (403 `recipient_not_allowed` if it
+     * does not match) and emails the code. Pass the returned `challengeId`
+     * to `verifyCode`.
+     */
+    verifyStart: async (
+      shareUrlOrSlug: string,
+      email: string,
+      opts: { locale?: string } = {},
+    ): Promise<VerificationStarted> => {
+      const { slug } = parseShareUrl(shareUrlOrSlug);
+      const body: Record<string, unknown> = { action: "verify_start", slug, email };
+      if (opts.locale !== undefined) body.locale = opts.locale;
+      const r = await this.#reveal<{ challenge_id: string; expires_in: number; max_attempts: number }>("POST", { body });
+      return { challengeId: r.challenge_id, expiresIn: r.expires_in, maxAttempts: r.max_attempts };
+    },
+
+    /**
+     * Trade the emailed code for a verification token. A wrong code throws
+     * `SecretRevealError` with code `wrong_code` and `attemptsLeft`; a used-up
+     * or expired challenge throws `code_expired` (start again).
+     */
+    verifyCode: async (shareUrlOrSlug: string, challengeId: string, code: string): Promise<VerificationResult> => {
+      const { slug } = parseShareUrl(shareUrlOrSlug);
+      const r = await this.#reveal<{ verification_token: string; expires_in: number }>("POST", {
+        body: { action: "verify_code", slug, challenge_id: challengeId, code: code.replace(/\s+/g, "") },
+      });
+      return { verificationToken: r.verification_token, expiresIn: r.expires_in };
+    },
+
+    /**
+     * Open a secret from its share URL and decrypt it here, as the reveal
+     * page does. **This spends a view**, and on a one-view secret it destroys
+     * it. The key never leaves this process: only the slug, the passphrase
+     * (which the server checks) and the verification token are sent.
+     *
+     * Throws `SecretCryptoError("missing_key")` before any request when the
+     * URL has no `#k=` key, so a view is not spent on a link that cannot be
+     * decrypted. Throws `SecretRevealError` with code `verification_required`
+     * when the sender limited the secret to certain recipients: call
+     * `verifyStart` and `verifyCode`, then pass the token as `verification`.
+     */
+    reveal: async (shareUrl: string, opts: RevealOptions = {}): Promise<RevealedSecret> => {
+      const parsed = parseShareUrl(shareUrl);
+      const key = opts.fragmentKey ?? parsed.fragmentKey;
+      if (!key) {
+        throw new SecretCryptoError(
+          "missing_key",
+          "This link has no key (#k=…). Opening it would spend a view on something that cannot be decrypted.",
+        );
+      }
+      const body: Record<string, unknown> = { slug: parsed.slug };
+      if (opts.passphrase !== undefined) body.passphrase = opts.passphrase;
+      const r = await this.#reveal<{
+        payload: string;
+        enc_version?: number;
+        is_final_view?: boolean;
+        views_remaining?: number | null;
+        attachments?: RevealedAttachment[];
+      }>("POST", {
+        body,
+        headers: opts.verification ? { [VERIFICATION_HEADER]: opts.verification } : undefined,
+      });
+      const text =
+        (r.enc_version ?? 0) >= ENC_VERSION_V1 ? await decryptPayload(r.payload, key, opts.passphrase) : r.payload;
+      return {
+        text,
+        template: parseTemplatePayload(text),
+        isFinalView: !!r.is_final_view,
+        viewsRemaining: r.views_remaining ?? null,
+        attachments: r.attachments ?? [],
+      };
+    },
   };
 
   /**
@@ -290,6 +757,8 @@ export class LinkPilot {
         secret_url: string;
         expires_at: string | null;
         burn_after_read: boolean;
+        max_views?: number | null;
+        views_used?: number;
       }>("POST", "/public/secrets", {
         auth: false,
         body: {
@@ -307,9 +776,12 @@ export class LinkPilot {
         fragmentKey: sealed.fragmentKey,
         expiresAt: res.expires_at,
         burnAfterRead: res.burn_after_read,
+        maxViews: res.max_views !== undefined ? res.max_views : res.burn_after_read ? 1 : null,
+        viewsUsed: res.views_used ?? 0,
+        template: null,
       };
     },
   };
 }
 
-export { LinkPilotApiError };
+export { LinkPilotApiError, SecretRevealError };
