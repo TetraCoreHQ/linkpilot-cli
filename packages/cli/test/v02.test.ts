@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { SecretRevealError, buildTemplatePayload, parseTemplatePayload } from "@uselinkpilot/sdk";
+import { LinkPilotApiError, SecretRevealError, buildTemplatePayload, parseTemplatePayload } from "@uselinkpilot/sdk";
 
 import { run } from "../src/run.js";
 import { writeStored } from "../src/credentials.js";
@@ -62,6 +62,7 @@ interface Opts {
   answers?: string[];
   interactive?: boolean;
   files?: Record<string, string>;
+  secret?: Record<string, unknown>;
 }
 
 function harness(o: Opts = {}) {
@@ -86,6 +87,30 @@ function harness(o: Opts = {}) {
           maxViews: mv,
           viewsUsed: 0,
           template: (a.template as string) ?? null,
+          allowedRecipient: a.allowedRecipient
+            ? "email" in (a.allowedRecipient as object)
+              ? { email: "a***@client.com" }
+              : a.allowedRecipient
+            : null,
+        };
+      },
+      get: async (...args: unknown[]) => {
+        calls.push({ method: "secrets.get", args });
+        return {
+          id: args[0],
+          secret_url: "https://shrd.link/s/abcdefghij",
+          status: "active",
+          expires_at: "2027-01-01T00:00:00.000Z",
+          burn_after_read: false,
+          burn_after_views: 3,
+          max_views: 3,
+          views_used: 1,
+          view_count: 1,
+          passphrase_protected: true,
+          template: "wifi",
+          allowed_recipient: { email: "n***@client.com" },
+          created_at: "2026-12-16T00:00:00.000Z",
+          ...(o.secret ?? {}),
         };
       },
       inspect: async (...args: unknown[]) => {
@@ -119,6 +144,10 @@ function harness(o: Opts = {}) {
       },
     },
     links: {
+      create: async (...args: unknown[]) => {
+        calls.push({ method: "links.create", args });
+        return linkRow();
+      },
       upsert: async (...args: unknown[]) => {
         calls.push({ method: "links.upsert", args });
         return { link: linkRow(), created: true, replayed: false };
@@ -250,7 +279,7 @@ describe("secrets create --template", () => {
 });
 
 describe("links upsert / update", () => {
-  it("upserts with an idempotency key, then schedules start_at with a PATCH", async () => {
+  it("upserts with an idempotency key and start_at in the one PUT", async () => {
     const h = harness();
     const code = await run(
       [
@@ -269,15 +298,51 @@ describe("links upsert / update", () => {
       h.deps,
     );
     expect(code).toBe(0);
-    expect(h.calls[0]).toEqual({
-      method: "links.upsert",
-      args: ["launch", { url: "https://example.com", domain: undefined, title: undefined, tags: ["q4", "launch"] }, { idempotencyKey: "k-1" }],
-    });
-    expect(h.calls[1]).toEqual({
-      method: "links.update",
-      args: ["l1", { startAt: "2027-01-04T09:00:00.000Z" }, { idempotencyKey: "k-1:start_at" }],
-    });
+    expect(h.calls).toEqual([
+      {
+        method: "links.upsert",
+        args: [
+          "launch",
+          {
+            url: "https://example.com",
+            domain: undefined,
+            title: undefined,
+            tags: ["q4", "launch"],
+            startAt: "2027-01-04T09:00:00.000Z",
+          },
+          { idempotencyKey: "k-1" },
+        ],
+      },
+    ]);
     expect(h.out.join("\n")).toMatch(/created/);
+  });
+
+  it("upsert: --start-at now sends null, and leaving it out sends no startAt", async () => {
+    const h = harness();
+    await run(["links", "upsert", "launch", "--url", "https://e.com", "--start-at", "now"], h.deps);
+    expect((h.calls[0].args[1] as Record<string, unknown>).startAt).toBeNull();
+    const h2 = harness();
+    await run(["links", "upsert", "launch", "--url", "https://e.com"], h2.deps);
+    expect(h2.calls[0].args[1]).not.toHaveProperty("startAt");
+    expect(h2.calls).toHaveLength(1);
+  });
+
+  it("create passes --start-at, and refuses a malformed one before any call", async () => {
+    const h = harness();
+    expect(
+      await run(["links", "create", "https://example.com", "--slug", "launch", "--start-at", "2027-01-04T09:00:00Z"], h.deps),
+    ).toBe(0);
+    expect(h.calls[0]).toMatchObject({
+      method: "links.create",
+      args: [{ url: "https://example.com", slug: "launch", startAt: "2027-01-04T09:00:00.000Z" }],
+    });
+    const h2 = harness();
+    await run(["shorten", "https://example.com"], h2.deps);
+    expect(h2.calls[0].args[0]).not.toHaveProperty("startAt");
+    const h3 = harness();
+    expect(await run(["links", "create", "https://example.com", "--start-at", "soon"], h3.deps)).toBe(1);
+    expect(h3.err.join("\n")).toMatch(/ISO 8601/);
+    expect(h3.calls).toHaveLength(0);
   });
 
   it("needs a slug and --url", async () => {
@@ -395,6 +460,89 @@ describe("secrets reveal", () => {
   });
 });
 
+describe("secrets get", () => {
+  it("prints the metadata, masked recipient included, and never a key", async () => {
+    const h = harness();
+    expect(await run(["secrets", "get", "sec_9"], h.deps)).toBe(0);
+    expect(h.calls).toEqual([{ method: "secrets.get", args: ["sec_9"] }]);
+    const printed = h.out.join("\n");
+    expect(printed).toMatch(/status\s+active/);
+    expect(printed).toMatch(/views\s+1 of 3/);
+    expect(printed).toMatch(/recipient\s+n\*\*\*@client\.com/);
+    expect(printed).toMatch(/passphrase\s+yes/);
+    expect(printed).not.toContain("#k=");
+  });
+
+  it("describes a domain rule and no view limit; --json prints the object", async () => {
+    const h = harness({ secret: { max_views: null, allowed_recipient: { domain: "client.com" }, template: null } });
+    await run(["secrets", "get", "sec_9"], h.deps);
+    expect(h.out.join("\n")).toMatch(/views\s+1 \(no view limit\)/);
+    expect(h.out.join("\n")).toMatch(/recipient\s+anyone at client\.com/);
+    const h2 = harness();
+    await run(["secrets", "get", "sec_9", "--json"], h2.deps);
+    expect(JSON.parse(h2.out.join("\n"))).toMatchObject({ id: "sec_9", views_used: 1, allowed_recipient: { email: "n***@client.com" } });
+  });
+
+  it("needs an id", async () => {
+    const h = harness();
+    expect(await run(["secrets", "get"], h.deps)).toBe(1);
+    expect(h.err.join("\n")).toMatch(/Usage: linkpilot secrets get/);
+  });
+});
+
+describe("secrets create --allowed-email / --allowed-domain", () => {
+  it("passes an address as allowedRecipient and says who can open it", async () => {
+    const h = harness({ stdin: pipedStdin("x\n") });
+    expect(await run(["secret", "--allowed-email", "ana@client.com"], h.deps)).toBe(0);
+    expect(h.calls[0].args[0]).toMatchObject({ secret: "x", allowedRecipient: { email: "ana@client.com" } });
+    expect(h.out.join("\n")).toMatch(/Only a\*\*\*@client\.com can open it/);
+  });
+
+  it("passes a domain, and --json carries the rule", async () => {
+    const h = harness({ stdin: pipedStdin("x\n") });
+    await run(["secrets", "create", "--allowed-domain", "client.com", "--json"], h.deps);
+    expect(h.calls[0].args[0]).toMatchObject({ allowedRecipient: { domain: "client.com" } });
+    expect(JSON.parse(h.out.join("\n"))).toMatchObject({ allowed_recipient: { domain: "client.com" } });
+  });
+
+  it("sends no rule by default", async () => {
+    const h = harness({ stdin: pipedStdin("x\n") });
+    await run(["secret"], h.deps);
+    expect((h.calls[0].args[0] as Record<string, unknown>).allowedRecipient).toBeUndefined();
+    expect(h.out.join("\n")).not.toMatch(/can open it/);
+  });
+
+  it("refuses both flags, or one without a value, before any call", async () => {
+    const h = harness({ stdin: pipedStdin("x\n") });
+    expect(await run(["secret", "--allowed-email", "a@b.com", "--allowed-domain", "b.com"], h.deps)).toBe(1);
+    expect(h.err.join("\n")).toMatch(/not both/);
+    expect(h.calls).toHaveLength(0);
+    const h2 = harness({ stdin: pipedStdin("x\n") });
+    expect(await run(["secret", "--allowed-domain"], h2.deps)).toBe(1);
+    expect(h2.err.join("\n")).toMatch(/--allowed-domain needs a value/);
+    expect(h2.calls).toHaveLength(0);
+  });
+
+  it("explains plan_required with the upgrade link", async () => {
+    const h = harness({ stdin: pipedStdin("x\n") });
+    h.deps.makeClient = () =>
+      ({
+        secrets: {
+          create: async () => {
+            throw new LinkPilotApiError({
+              code: "plan_required",
+              status: 403,
+              message: "Recipient verification is available on Pro and above.",
+              upgradeUrl: "https://uselinkpilot.com/pricing",
+            });
+          },
+        },
+      }) as never;
+    expect(await run(["secret", "--allowed-email", "ana@client.com"], h.deps)).toBe(1);
+    expect(h.err.join("\n")).toMatch(/Pro and above\.\nUpgrade: https:\/\/uselinkpilot\.com\/pricing/);
+  });
+});
+
 describe("login", () => {
   it("names the plan instead of printing [object Object]", async () => {
     const h = harness();
@@ -409,6 +557,6 @@ describe("subcommands", () => {
   it("rejects unknown ones", async () => {
     const h = harness();
     expect(await run(["secrets", "frob"], h.deps)).toBe(1);
-    expect(h.err.join("\n")).toMatch(/Use: create, list, reveal, revoke, templates/);
+    expect(h.err.join("\n")).toMatch(/Use: create, list, get, reveal, revoke, templates/);
   });
 });

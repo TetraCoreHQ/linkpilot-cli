@@ -12,8 +12,11 @@ import {
   SECRET_TEMPLATE_IDS,
   getSecretTemplate,
   crypto as lpCrypto,
+  type AllowedRecipient,
   type CreatedSecret,
   type FieldValues,
+  type MaskedAllowedRecipient,
+  type SecretSummary,
   type ParsedTemplate,
   type SecretTemplateId,
   type UpdateLinkInput,
@@ -54,6 +57,8 @@ COMMANDS
   secrets create [text]       Create a secret link. Prefer stdin (see below).
                               "linkpilot secret" is the same command.
   secrets list                List your secret links (metadata only).
+  secrets get <id>            Show one secret link's status and views
+                              (metadata only). Spends no view.
   secrets reveal <link>       Open a secret link and print it. Spends a view.
   secrets revoke <id>         Revoke a secret link.
   secrets templates           List the credential templates and their fields.
@@ -90,6 +95,12 @@ SECRET OPTIONS
                          value from stdin, which keeps it out of shell history.
   --field-file <key=path>
                          Read one template field from a file (an SSH key).
+  --allowed-email <address>
+                         Only this address can open the secret. The reader
+                         gets a 6-digit code by email first. Pro and above.
+  --allowed-domain <domain>
+                         Only addresses at this domain (client.com) can open
+                         it. Use one of the two, not both.
 
 REVEAL OPTIONS
   --passphrase <s>       If the secret has one. Asked for in a terminal.
@@ -106,8 +117,10 @@ LINK OPTIONS
   --url <url>            Destination (upsert, update).
   --status active|paused (update)
   --expires-at <iso>     When the link stops working; "never" removes it.
-  --start-at <iso>       When the link goes live; "now" makes it live now.
-                         Before it, visitors see a holding page.
+  --start-at <iso>       When the link goes live (create, upsert, update). It
+                         must be in the future. Before it, visitors see a
+                         holding page. "now" makes the link live now; on
+                         upsert, leaving it out keeps the current time.
   --idempotency-key <k>  Safe retries for upsert and update: a repeat with the
                          same key and body within 24 hours writes nothing new.
   Clear a title with --title= and the tags with --tags=.
@@ -237,6 +250,27 @@ async function collectTemplateFields(ctx: Ctx, templateId: SecretTemplateId): Pr
   return values;
 }
 
+/** --allowed-email / --allowed-domain → the SDK's allowedRecipient. */
+function parseAllowedRecipient(ctx: Ctx): AllowedRecipient | undefined {
+  const flags = ctx.argv.flags;
+  for (const name of ["allowed-email", "allowed-domain"]) {
+    if (flags[name] === true) throw new Error(`--${name} needs a value.`);
+  }
+  const email = flagString(flags, "allowed-email");
+  const domain = flagString(flags, "allowed-domain");
+  if (email !== undefined && domain !== undefined) {
+    throw new Error("Pass --allowed-email or --allowed-domain, not both.");
+  }
+  if (email !== undefined) return { email };
+  if (domain !== undefined) return { domain };
+  return undefined;
+}
+
+function describeRecipient(r: MaskedAllowedRecipient | null | undefined): string {
+  if (!r) return "";
+  return "email" in r ? r.email : `anyone at ${r.domain}`;
+}
+
 function describeViews(maxViews: number | null): string {
   if (maxViews === null) return "It stays readable until it expires or is revoked.";
   return maxViews === 1 ? "It self-destructs after one view." : `It self-destructs after ${maxViews} views.`;
@@ -255,6 +289,7 @@ export async function cmdSecret(ctx: Ctx): Promise<number> {
     ttlSeconds: parseTtl(flagString(flags, "ttl")) ?? flagNumber(flags, "ttl-seconds"),
     maxViews: parseMaxViews(flagString(flags, "max-views")),
     burnAfterRead: flags["no-burn"] ? false : undefined,
+    allowedRecipient: parseAllowedRecipient(ctx),
   };
 
   let created: CreatedSecret;
@@ -291,6 +326,9 @@ export async function cmdSecret(ctx: Ctx): Promise<number> {
       "This link contains the decryption key. It is the only copy: LinkPilot",
       "cannot read the secret and cannot recover it if the link is lost.",
       describeViews(created.maxViews),
+      ...(created.allowedRecipient
+        ? [`Only ${describeRecipient(created.allowedRecipient)} can open it, after confirming a code sent by email.`]
+        : []),
     ].join("\n"),
     {
       id: created.id,
@@ -301,6 +339,7 @@ export async function cmdSecret(ctx: Ctx): Promise<number> {
       max_views: created.maxViews,
       views_used: created.viewsUsed,
       template: created.template,
+      allowed_recipient: created.allowedRecipient,
     },
   );
   return 0;
@@ -308,7 +347,8 @@ export async function cmdSecret(ctx: Ctx): Promise<number> {
 
 export async function cmdShorten(ctx: Ctx): Promise<number> {
   const url = ctx.argv.positional[0];
-  if (!url) throw new Error("Usage: linkpilot links create <url>");
+  if (!url) throw new Error("Usage: linkpilot links create <url> [--slug s] [--domain host] [--title t] [--tags a,b] [--start-at iso]");
+  const startAt = parseWhen(flagString(ctx.argv.flags, "start-at"), "start-at", "now");
   const lp = client(ctx, { requireKey: true });
 
   const link = await lp.links.create({
@@ -317,6 +357,7 @@ export async function cmdShorten(ctx: Ctx): Promise<number> {
     domain: flagString(ctx.argv.flags, "domain"),
     title: flagString(ctx.argv.flags, "title"),
     tags: parseTags(flagString(ctx.argv.flags, "tags")),
+    ...(startAt !== undefined ? { startAt } : {}),
   });
 
   if (ctx.argv.flags.quiet) ctx.out(link.short_url);
@@ -376,18 +417,12 @@ export async function cmdLinksUpsert(ctx: Ctx): Promise<number> {
       domain: flagString(flags, "domain"),
       title: flagString(flags, "title"),
       tags: parseTags(flagString(flags, "tags")),
+      // Left out, an existing link keeps its go-live time; "now" (null) clears it.
+      ...(startAt !== undefined ? { startAt } : {}),
     },
     { idempotencyKey },
   );
-  let link = result.link;
-  // The API takes start_at only on PATCH, so schedule with a second call.
-  if (startAt !== undefined) {
-    link = await lp.links.update(
-      link.id,
-      { startAt },
-      { idempotencyKey: idempotencyKey ? `${idempotencyKey.slice(0, 246)}:start_at` : undefined },
-    );
-  }
+  const link = result.link;
 
   if (flags.quiet) {
     ctx.out(link.short_url);
@@ -462,11 +497,37 @@ export async function cmdSecretsList(ctx: Ctx): Promise<number> {
             const limit = s.max_views !== undefined ? s.max_views : s.burn_after_views;
             const views = limit === null ? `${used} views` : `${used} of ${limit} views`;
             const kind = s.template ? `  ${getSecretTemplate(s.template)?.label ?? s.template}` : "";
-            return `${s.id}  ${s.status.padEnd(8)}  ${views}  ${s.secret_url}${kind}`;
+            const who = s.allowed_recipient ? `  for ${describeRecipient(s.allowed_recipient)}` : "";
+            return `${s.id}  ${s.status.padEnd(8)}  ${views}  ${s.secret_url}${kind}${who}`;
           }),
         ].join("\n"),
     page,
   );
+  return 0;
+}
+
+function secretDetails(s: SecretSummary): string {
+  const used = s.views_used ?? s.view_count;
+  const limit = s.max_views !== undefined ? s.max_views : s.burn_after_views;
+  const rows: Array<[string, string]> = [
+    ["id", s.id],
+    ["status", s.status],
+    ["views", limit === null ? `${used} (no view limit)` : `${used} of ${limit}`],
+    ["link", `${s.secret_url}  (no key: this cannot open the secret)`],
+    ["expires", s.expires_at ?? "never"],
+    ["passphrase", s.passphrase_protected ? "yes" : "no"],
+  ];
+  if (s.template) rows.push(["template", getSecretTemplate(s.template)?.label ?? s.template]);
+  rows.push(["recipient", s.allowed_recipient ? describeRecipient(s.allowed_recipient) : "anyone with the link"]);
+  rows.push(["created", s.created_at]);
+  return rows.map(([k, v]) => `${k.padEnd(11)}${v}`).join("\n");
+}
+
+export async function cmdSecretsGet(ctx: Ctx): Promise<number> {
+  const id = ctx.argv.positional[0];
+  if (!id) throw new Error("Usage: linkpilot secrets get <secret id>");
+  const s = await client(ctx, { requireKey: true }).secrets.get(id);
+  emit(ctx, secretDetails(s), s);
   return 0;
 }
 
@@ -584,6 +645,8 @@ export async function cmdSecrets(ctx: Ctx): Promise<number> {
     case undefined:
     case "list":
       return cmdSecretsList(shifted(ctx));
+    case "get":
+      return cmdSecretsGet(shifted(ctx));
     case "create":
       return cmdSecret(shifted(ctx));
     case "reveal":
@@ -593,7 +656,7 @@ export async function cmdSecrets(ctx: Ctx): Promise<number> {
     case "templates":
       return cmdTemplates(shifted(ctx));
     default:
-      throw new Error(`Unknown secrets command "${sub}". Use: create, list, reveal, revoke, templates.`);
+      throw new Error(`Unknown secrets command "${sub}". Use: create, list, get, reveal, revoke, templates.`);
   }
 }
 

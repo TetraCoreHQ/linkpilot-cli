@@ -73,6 +73,31 @@ linkpilot secret --template ssh_key --field host=build.example.com \
   --field user=deploy --field-file privateKey=./id_ed25519
 ```
 
+### Limiting who can open it
+
+On Pro and above, `--allowed-email` limits a secret to one address and
+`--allowed-domain` to anyone at one domain. Before the reveal, the reader
+types their address and gets a 6-digit code by email. Use one flag or the
+other, not both.
+
+```bash
+echo "$TOKEN" | linkpilot secret --allowed-email ana@client.com
+echo "$TOKEN" | linkpilot secret --allowed-domain client.com
+```
+
+On a plan without recipient verification the command fails with the upgrade
+link.
+
+### Checking a secret
+
+`secrets get <id>` shows one secret's status, views used, view limit and
+recipient rule (the address masked) without spending a view. Use it to see
+whether the recipient has opened it yet. It never shows the secret or its key.
+
+```bash
+linkpilot secrets get 6b1e…
+```
+
 ### Opening a secret
 
 ```bash
@@ -122,8 +147,13 @@ Before `--start-at`, visitors see a holding page instead of the redirect.
 linkpilot links update 3f9c… --start-at 2027-01-04T09:00:00Z
 ```
 
-`links upsert --start-at` also works. The API takes the start time only on
-an update, so the CLI sends it as a second request after the upsert.
+`--start-at` also works on `links create` and `links upsert`. The time must
+be in the future. On `upsert`, `--start-at now` makes the link live now and
+leaving the flag out keeps the current time.
+
+```bash
+linkpilot links create https://example.com/launch --slug launch --start-at 2027-01-04T09:00:00Z
+```
 
 ## Authentication
 
@@ -145,6 +175,7 @@ Create a key at <https://uselinkpilot.com/app/api-keys>.
 |---|---|
 | `secrets create [text]` (or `secret`) | Create a secret link |
 | `secrets list` (or `secrets`) | List secret links, metadata only |
+| `secrets get <id>` | Show one secret link's status and views, metadata only |
 | `secrets reveal <link>` | Open a secret link and print it |
 | `secrets revoke <id>` (or `revoke`) | Revoke a secret link |
 | `secrets templates` | List the credential templates |

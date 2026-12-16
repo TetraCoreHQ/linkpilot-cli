@@ -26,6 +26,8 @@ export type {
   UpdateLinkInput,
   WriteOptions,
   SecretSummary,
+  AllowedRecipient,
+  MaskedAllowedRecipient,
   CreatedSecret,
   CreateSecretInput,
   SecretStatus,

@@ -17,6 +17,7 @@ export const API_ERROR_CODES = [
   "conflict",
   "plan_limit",
   "pro_required",
+  "plan_required",
   "rate_limited",
   "internal_error",
 ] as const;
@@ -31,6 +32,8 @@ export const ERROR_STATUS: Record<ApiErrorCode, number> = {
   conflict: 409,
   plan_limit: 402,
   pro_required: 402,
+  /** A field the plan does not include, such as `allowed_recipient` on Free. */
+  plan_required: 403,
   rate_limited: 429,
   internal_error: 500,
 };
@@ -42,7 +45,7 @@ export interface ApiErrorBody {
 export class LinkPilotApiError extends Error {
   readonly code: ApiErrorCode | "unknown_error";
   readonly status: number;
-  /** Present on plan_limit / pro_required. */
+  /** Present on plan_limit, pro_required and plan_required. */
   readonly upgradeUrl?: string;
   /** Seconds to wait, from the Retry-After header, on rate_limited. */
   readonly retryAfterSeconds?: number;
@@ -79,9 +82,13 @@ export class LinkPilotApiError extends Error {
     return this.code === "disabled";
   }
 
-  /** The workspace's plan is the blocker, not the request. */
+  /**
+   * The workspace's plan is the blocker, not the request: `plan_limit` (a
+   * quota, 402), `pro_required` (402) or `plan_required` (403, such as
+   * `allowedRecipient` on Free). `upgradeUrl` says where to upgrade.
+   */
   get needsUpgrade(): boolean {
-    return this.code === "plan_limit" || this.code === "pro_required";
+    return this.code === "plan_limit" || this.code === "pro_required" || this.code === "plan_required";
   }
 }
 

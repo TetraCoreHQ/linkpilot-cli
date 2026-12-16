@@ -112,6 +112,42 @@ If you encrypt yourself, `buildTemplatePayload(id, fields)` returns the
 plaintext to encrypt (`{"v":2,"template":"<id>","fields":{…}}`) and
 `parseTemplatePayload(text)` reads one back.
 
+### Limiting who can open it
+
+On Pro and above, `allowedRecipient` limits a secret to one address or to
+anyone at one domain. Before the reveal, the reader types their address and
+gets a 6-digit code by email. Only a reader who enters the code receives the
+ciphertext. This is an access check on top of the link, not part of the
+encryption.
+
+```ts
+const s = await lp.secrets.create({
+  secret: "…",
+  allowedRecipient: { email: "ana@client.com" }, // or { domain: "client.com" }
+});
+s.allowedRecipient; // { email: "a***@client.com" }
+```
+
+The API returns the address masked to its first character, in `create`,
+`list` and `get` alike. On a plan without recipient verification the call
+fails with `LinkPilotApiError` code `plan_required` (HTTP 403), and
+`upgradeUrl` says where to upgrade.
+
+### Checking a secret
+
+`secrets.get(id)` returns one secret's metadata without spending a view.
+Use it to see whether the recipient has opened it yet:
+
+```ts
+const s = await lp.secrets.get(created.id);
+s.status;     // "active", "burned", "expired" or "revoked"
+s.views_used; // reveals so far
+s.max_views;  // the view limit, or null for none
+```
+
+`secrets.list()` returns the same object for every secret, newest first.
+Neither returns the payload.
+
 ### Opening a secret
 
 `secrets.reveal(shareUrl)` does what the reveal page does: it fetches the
@@ -166,13 +202,18 @@ const { link, created, replayed } = await lp.links.upsert(
 
 `links.update(id, changes)` changes only the fields you pass (`PATCH`):
 `url`, `title` (`null` clears it), `tags`, `status` (`"active"` or
-`"paused"`), `expiresAt` and `startAt`. Before `startAt`, visitors see a
-holding page instead of the redirect; `null` makes the link live now. The
-API takes `startAt` only on `PATCH`, so schedule a new link with `create` or
-`upsert` and then `update`.
+`"paused"`), `expiresAt` and `startAt`.
+
+`startAt` schedules when a link goes live, on `create`, `upsert` and
+`update`. Before it, visitors see a holding page instead of the redirect. It
+must be in the future; a past time is a `400 invalid_request`. `null` makes
+the link live now. On `upsert`, leaving `startAt` out keeps an existing
+link's time.
 
 ```ts
-await lp.links.update(link.id, { startAt: new Date("2027-01-04T09:00:00Z") });
+await lp.links.create({ url: "https://example.com/launch", startAt: new Date("2027-01-04T09:00:00Z") });
+await lp.links.upsert("launch", { url: "https://example.com/launch", startAt: null }); // live now
+await lp.links.update(link.id, { startAt: "2027-02-01T09:00:00Z" });
 ```
 
 With an `Idempotency-Key`, a retry of the same request within 24 hours gets
@@ -190,7 +231,8 @@ try {
   await lp.links.create({ url });
 } catch (e) {
   if (e instanceof LinkPilotApiError) {
-    if (e.needsUpgrade) console.error(`Plan limit. ${e.upgradeUrl}`);
+    // plan_limit, pro_required or plan_required
+    if (e.needsUpgrade) console.error(`Not on this plan. ${e.upgradeUrl}`);
     else if (e.isRetryable) console.error(`Retry in ${e.retryAfterSeconds ?? 5}s`);
     else if (e.isDisabled) console.error("The API is not enabled for this deployment yet.");
   }

@@ -108,6 +108,13 @@ export interface CreateLinkInput {
   domain?: string;
   title?: string;
   tags?: string[];
+  /**
+   * When the link goes live; must be in the future (a past time is
+   * `400 invalid_request`). Before it, visitors see a holding page instead of
+   * the redirect. Omit it, or pass null, for a link that is live now. Sent as
+   * `start_at`.
+   */
+  startAt?: string | Date | null;
 }
 
 /** `PUT /links/{slug}`. The slug goes in the path, never in the body. */
@@ -119,6 +126,11 @@ export interface UpsertLinkInput {
   title?: string;
   /** Omitted on an update = unchanged. */
   tags?: string[];
+  /**
+   * When the link goes live; must be in the future. Omitted on an update =
+   * unchanged; null makes the link live now. Sent as `start_at`.
+   */
+  startAt?: string | Date | null;
 }
 
 export interface UpsertLinkResult {
@@ -141,9 +153,8 @@ export interface UpdateLinkInput {
   /** When the link stops working; null removes the expiry. */
   expiresAt?: string | Date | null;
   /**
-   * When the link goes live; before it, visitors see a holding page instead
-   * of the redirect. null makes it live now. The API accepts this field only
-   * on `PATCH`, so it is not on `create` or `upsert`.
+   * When the link goes live; must be in the future. Before it, visitors see
+   * a holding page instead of the redirect. null makes it live now.
    */
   startAt?: string | Date | null;
 }
@@ -158,20 +169,43 @@ export interface WriteOptions {
   idempotencyKey?: string;
 }
 
+/**
+ * Who may open a secret: one address, or anyone at one domain. The reader
+ * confirms their address with a 6-digit emailed code before the ciphertext
+ * is released. An access check on top of the link, not part of the
+ * encryption. Pro and above.
+ */
+export type AllowedRecipient = { email: string } | { domain: string };
+
+/**
+ * `allowed_recipient` as the API returns it: a domain rule as stored, or the
+ * address masked to its first character (`{ email: "n***@client.com" }`), so
+ * a listing never hands out the full address.
+ */
+export type MaskedAllowedRecipient = { email: string } | { domain: string };
+
+/**
+ * The secret object, as `POST /secrets`, `GET /secrets` and
+ * `GET /secrets/{id}` return it. Metadata only: never the payload.
+ */
 export interface SecretSummary {
   id: string;
   secret_url: string;
+  /** `active`, `burned`, `expired` or `revoked`. */
   status: string;
   expires_at: string | null;
   burn_after_read: boolean;
   burn_after_views: number | null;
   /** The view limit (null for none). Same value as `burn_after_views`. */
-  max_views?: number | null;
+  max_views: number | null;
   /** Reveals so far. Same value as `view_count`. */
-  views_used?: number;
+  views_used: number;
   view_count: number;
   passphrase_protected: boolean;
-  template?: string | null;
+  /** The credential template id, or null for free text. */
+  template: string | null;
+  /** null when anyone with the link may open it. The address is masked. */
+  allowed_recipient: MaskedAllowedRecipient | null;
   created_at: string;
 }
 
@@ -190,6 +224,8 @@ export interface CreatedSecret {
   viewsUsed: number;
   /** The template id, when the secret was created from one. */
   template: SecretTemplateId | null;
+  /** The recipient rule as the API stored it, address masked; null for anyone with the link. */
+  allowedRecipient: MaskedAllowedRecipient | null;
 }
 
 export interface CreateSecretInput {
@@ -232,6 +268,15 @@ export interface CreateSecretInput {
    * request is made.
    */
   burnAfterRead?: boolean;
+  /**
+   * Pro and above. Limit who may open the secret: `{ email: "ana@client.com" }`
+   * for one address, or `{ domain: "client.com" }` for anyone at that domain.
+   * The reader types their address and gets a 6-digit code by email before
+   * the ciphertext is released (see `secrets.verifyStart`). Sent as
+   * `allowed_recipient`. A plan without recipient verification answers
+   * `403 plan_required` with an `upgradeUrl`.
+   */
+  allowedRecipient?: AllowedRecipient;
 }
 
 /** What `GET` on the reveal endpoint says about a secret, without spending a view. */
@@ -340,6 +385,29 @@ export function resolveMaxViews(input: Pick<CreateSecretInput, "maxViews" | "bur
     );
   }
   return max;
+}
+
+/**
+ * The `allowed_recipient` body to send, or undefined to send none. Checks the
+ * shape (exactly one of `email` or `domain`, a non-empty string) so a typo
+ * fails here instead of after the encryption; the API normalizes and checks
+ * the address or domain itself.
+ */
+function resolveAllowedRecipient(v: AllowedRecipient | undefined): AllowedRecipient | undefined {
+  if (v === undefined) return undefined;
+  const shape = 'allowedRecipient must be { email: "name@client.com" } or { domain: "client.com" }.';
+  if (v === null || typeof v !== "object") throw new Error(shape);
+  const keys = Object.keys(v);
+  if (keys.length !== 1 || (keys[0] !== "email" && keys[0] !== "domain")) throw new Error(shape);
+  const value = (v as Record<string, unknown>)[keys[0]];
+  if (typeof value !== "string" || value.trim() === "") throw new Error(shape);
+  if (keys[0] === "email" && !value.includes("@")) {
+    throw new Error("allowedRecipient.email must be one email address such as name@client.com.");
+  }
+  if (keys[0] === "domain" && value.replace(/^@/, "").includes("@")) {
+    throw new Error("allowedRecipient.domain must be a domain such as client.com. Use email for one address.");
+  }
+  return keys[0] === "email" ? { email: value.trim() } : { domain: value.trim() };
 }
 
 /** The slug and (if present) the key from a share URL, or a bare slug. */
@@ -471,8 +539,16 @@ export class LinkPilot {
   }
 
   readonly links = {
-    create: (input: CreateLinkInput): Promise<Link> =>
-      this.#request<Link>("POST", "/links", { body: input, auth: true }),
+    /** Create a short link (`POST /links`). `startAt` schedules its go-live. */
+    create: async (input: CreateLinkInput): Promise<Link> => {
+      const body: Record<string, unknown> = { url: input.url };
+      if (input.slug !== undefined) body.slug = input.slug;
+      if (input.domain !== undefined) body.domain = input.domain;
+      if (input.title !== undefined) body.title = input.title;
+      if (input.tags !== undefined) body.tags = input.tags;
+      if (input.startAt !== undefined) body.start_at = isoOrNull(input.startAt);
+      return this.#request<Link>("POST", "/links", { body, auth: true });
+    },
 
     /**
      * Create the link with this slug, or update it if this workspace already
@@ -481,7 +557,8 @@ export class LinkPilot {
      *
      * On shrd.link, slugs are shared by every workspace, so one another
      * workspace uses is a `409 conflict`. Fields left out of an update keep
-     * their values.
+     * their values, `startAt` included; `startAt: null` makes the link live
+     * now.
      */
     upsert: async (slug: string, input: UpsertLinkInput, opts: WriteOptions = {}): Promise<UpsertLinkResult> => {
       if ((input as unknown as Record<string, unknown>).slug !== undefined) {
@@ -492,6 +569,7 @@ export class LinkPilot {
       if (input.domain !== undefined) body.domain = input.domain;
       if (input.title !== undefined) body.title = input.title;
       if (input.tags !== undefined) body.tags = input.tags;
+      if (input.startAt !== undefined) body.start_at = isoOrNull(input.startAt);
       const { res, data } = await this.#call("PUT", `/links/${encodeURIComponent(slug)}`, {
         body,
         auth: true,
@@ -540,11 +618,13 @@ export class LinkPilot {
      * There is no recovery path: if the share URL is lost the secret is gone,
      * including for LinkPilot.
      *
-     * Every input check (view limit, alias conflict, template fields) runs
+     * Every input check (view limit, alias conflict, template fields, the
+     * shape of `allowedRecipient`) runs
      * before anything is encrypted or sent.
      */
     create: async (input: CreateSecretInput): Promise<CreatedSecret> => {
       const maxViews = resolveMaxViews(input);
+      const allowedRecipient = resolveAllowedRecipient(input.allowedRecipient);
 
       let plaintext: string;
       if (input.template !== undefined && !isSecretTemplateId(input.template)) {
@@ -577,6 +657,7 @@ export class LinkPilot {
       if (maxViews !== undefined) body.max_views = maxViews;
       if (input.burnAfterRead !== undefined) body.burn_after_read = input.burnAfterRead;
       if (input.template !== undefined) body.template = input.template;
+      if (allowedRecipient !== undefined) body.allowed_recipient = allowedRecipient;
       if (sealed.passphraseVerifier !== undefined) {
         // The verifier, never the passphrase itself: it is half of the key.
         // `encryptPayload` derives it from the same NFKC form and the same
@@ -593,7 +674,8 @@ export class LinkPilot {
         burn_after_read: boolean;
         max_views?: number | null;
         views_used?: number;
-        template?: string;
+        template?: string | null;
+        allowed_recipient?: MaskedAllowedRecipient | null;
       }>("POST", "/secrets", { body, auth: true });
 
       return {
@@ -607,12 +689,21 @@ export class LinkPilot {
         maxViews: res.max_views !== undefined ? res.max_views : res.burn_after_read ? 1 : null,
         viewsUsed: res.views_used ?? 0,
         template: isSecretTemplateId(res.template) ? res.template : (input.template ?? null),
+        allowedRecipient: res.allowed_recipient ?? null,
       };
     },
 
     /** Metadata only. No route returns a payload or a ciphertext. */
     list: (opts: { limit?: number; cursor?: string } = {}): Promise<Paged<SecretSummary>> =>
       this.#request<Paged<SecretSummary>>("GET", "/secrets", { query: opts, auth: true }),
+
+    /**
+     * One secret's metadata (`GET /secrets/{id}`), for checking whether it
+     * has been opened (`views_used`, `status`). Never the payload. A secret
+     * outside this key's workspace is `404 not_found`.
+     */
+    get: (id: string): Promise<SecretSummary> =>
+      this.#request<SecretSummary>("GET", `/secrets/${encodeURIComponent(id)}`, { auth: true }),
 
     revoke: (id: string): Promise<void> =>
       this.#request<void>("DELETE", `/secrets/${encodeURIComponent(id)}`, { auth: true }),
@@ -779,6 +870,7 @@ export class LinkPilot {
         maxViews: res.max_views !== undefined ? res.max_views : res.burn_after_read ? 1 : null,
         viewsUsed: res.views_used ?? 0,
         template: null,
+        allowedRecipient: null,
       };
     },
   };

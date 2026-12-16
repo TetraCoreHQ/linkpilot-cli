@@ -20,9 +20,24 @@ Both packages share a version number.
   reports whether the link was created and whether the response was replayed.
 - `links.update(id, changes, { idempotencyKey })` calls `PATCH /links/{id}`,
   including `startAt` (scheduled go-live), `expiresAt` and `status`.
-- `Link` has `domain`, `status` and `start_at`; `SecretSummary` has
-  `max_views`, `views_used` and `template`.
-- New error code `conflict` (409).
+- `startAt` also works on `links.create` and `links.upsert` (API 1.2.0). It
+  must be in the future. On `upsert`, leaving it out keeps the current
+  value and `null` makes the link live now.
+- `secrets.get(id)` calls `GET /secrets/{id}`: one secret's metadata, such
+  as `status` and `views_used`, without spending a view.
+- `secrets.create` takes `allowedRecipient: { email } | { domain }` (Pro and
+  above), sent as `allowed_recipient`. The reader confirms their address
+  with an emailed code before the reveal. The shape is checked before
+  anything is encrypted or sent. The result has `allowedRecipient` as the
+  API returns it, with the address masked (`{ email: "a***@client.com" }`).
+- `Link` has `domain`, `status` and `start_at`. `SecretSummary` (the secret
+  object from `create`, `list` and `get`) always has `max_views`,
+  `views_used`, `template` (null for free text) and `allowed_recipient`
+  (masked, or null). New types: `AllowedRecipient` and
+  `MaskedAllowedRecipient`.
+- New error codes `conflict` (409) and `plan_required` (403, for example
+  `allowedRecipient` on Free, with `upgradeUrl`). `needsUpgrade` is true for
+  `plan_required` as well as `plan_limit` and `pro_required`, which stays.
 - Opening a secret: `secrets.inspect`, `secrets.verifyStart`,
   `secrets.verifyCode` and `secrets.reveal` call the reveal endpoint the
   reveal page uses, and decrypt in your process. `reveal` spends a view. It
@@ -41,10 +56,15 @@ Both packages share a version number.
   to certain recipients, the email address and the emailed code. Outside a
   terminal: `--email` sends the code and exits with code 2, then
   `--challenge <id> --code <code>` opens the secret.
+- `secrets create --allowed-email <address>` or `--allowed-domain <domain>`
+  limits who can open the secret (Pro and above). On a plan without it, the
+  error includes the upgrade link.
+- `secrets get <id>` shows one secret's status, views and masked recipient
+  rule without spending a view. `secrets list` shows the recipient rule too.
 - `secrets templates`, `secrets list`, `secrets revoke`.
 - `links upsert <slug> --url …` with `--idempotency-key` and `--start-at`
-  (sent as a second, PATCH request), `links update <id>`, `links create`,
-  `links list`.
+  (part of the same PUT request), `links update <id>`, `links create` (also
+  with `--start-at`), `links list`.
 - `login` printed `[object Object]` for the plan; it now prints its name.
 
 ## 0.1.6 and earlier

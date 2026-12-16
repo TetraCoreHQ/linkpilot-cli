@@ -9,6 +9,8 @@ import {
   LinkPilotApiError,
   SecretRevealError,
   API_KEY_PREFIX,
+  API_ERROR_CODES,
+  ERROR_STATUS,
   DEFAULT_REVEAL_URL,
   SECRET_TEMPLATES,
   SECRET_TEMPLATE_IDS,
@@ -426,6 +428,170 @@ describe("opening a secret", () => {
     const err = await new LinkPilot({ fetch: f.fn }).secrets.reveal("https://shrd.link/s/abcdefghij").catch((e) => e);
     expect(err).toBeInstanceOf(SecretCryptoError);
     expect(err.code).toBe("missing_key");
+    expect(f.calls).toHaveLength(0);
+  });
+});
+
+const secretRow = (extra: Record<string, unknown> = {}) => ({
+  id: "sec_1",
+  secret_url: "https://shrd.link/s/abcdefghij",
+  status: "active",
+  expires_at: null,
+  burn_after_read: false,
+  burn_after_views: 3,
+  max_views: 3,
+  views_used: 1,
+  view_count: 1,
+  passphrase_protected: false,
+  template: null,
+  allowed_recipient: { email: "n***@client.com" },
+  created_at: "2026-12-16T00:00:00.000Z",
+  ...extra,
+});
+
+describe("secrets.get", () => {
+  it("GETs /secrets/{id} with the key and returns the secret object", async () => {
+    const f = fakeFetch(() => ({ body: secretRow() }));
+    const out = await new LinkPilot({ apiKey: KEY, fetch: f.fn }).secrets.get("sec 1/x");
+    const req = f.calls[0];
+    expect(req.method).toBe("GET");
+    expect(new URL(req.url).pathname.endsWith("/api-v1/secrets/sec%201%2Fx")).toBe(true);
+    expect(req.headers.Authorization).toBe(`Bearer ${KEY}`);
+    expect(req.body).toBeUndefined();
+    expect(out).toMatchObject({ max_views: 3, views_used: 1, template: null, allowed_recipient: { email: "n***@client.com" } });
+  });
+
+  it("maps 404 to not_found", async () => {
+    const f = fakeFetch(() => ({ status: 404, body: { error: { code: "not_found", message: "Secret not found." } } }));
+    const err = await new LinkPilot({ apiKey: KEY, fetch: f.fn }).secrets.get("nope").catch((e) => e);
+    expect(err).toBeInstanceOf(LinkPilotApiError);
+    expect(err.code).toBe("not_found");
+  });
+});
+
+describe("secrets.create: allowedRecipient", () => {
+  it("sends allowed_recipient in snake_case and maps the masked rule back", async () => {
+    const f = fakeFetch(() => created({ allowed_recipient: { email: "a***@client.com" } }));
+    const out = await new LinkPilot({ apiKey: KEY, fetch: f.fn }).secrets.create({
+      secret: "x",
+      allowedRecipient: { email: " ana@client.com " },
+    });
+    const body = f.calls[0].body as Record<string, unknown>;
+    expect(body.allowed_recipient).toEqual({ email: "ana@client.com" });
+    expect(body.allowedRecipient).toBeUndefined();
+    expect(out.allowedRecipient).toEqual({ email: "a***@client.com" });
+  });
+
+  it("sends a domain rule, and reports null when the server has none", async () => {
+    const f = fakeFetch(() => created({ allowed_recipient: { domain: "client.com" } }));
+    const c = new LinkPilot({ apiKey: KEY, fetch: f.fn });
+    const out = await c.secrets.create({ secret: "x", allowedRecipient: { domain: "client.com" } });
+    expect((f.calls[0].body as Record<string, unknown>).allowed_recipient).toEqual({ domain: "client.com" });
+    expect(out.allowedRecipient).toEqual({ domain: "client.com" });
+
+    const g = fakeFetch(() => created());
+    const plain = await new LinkPilot({ apiKey: KEY, fetch: g.fn }).secrets.create({ secret: "x" });
+    expect((g.calls[0].body as Record<string, unknown>).allowed_recipient).toBeUndefined();
+    expect(plain.allowedRecipient).toBeNull();
+  });
+
+  it("refuses a malformed rule before any request", async () => {
+    const f = fakeFetch(() => created());
+    const c = new LinkPilot({ apiKey: KEY, fetch: f.fn });
+    for (const bad of [
+      {},
+      { email: "a@b.com", domain: "b.com" },
+      { email: "" },
+      { email: "not-an-address" },
+      { domain: "ana@client.com" },
+      { phone: "123" },
+    ]) {
+      await expect(c.secrets.create({ secret: "x", allowedRecipient: bad as never })).rejects.toThrow(/allowedRecipient/);
+    }
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("maps 403 plan_required with its upgrade URL", async () => {
+    const f = fakeFetch(() => ({
+      status: 403,
+      body: {
+        error: {
+          code: "plan_required",
+          message: "Recipient verification is available on Pro and above.",
+          upgrade_url: "https://uselinkpilot.com/pricing",
+        },
+      },
+    }));
+    const err = await new LinkPilot({ apiKey: KEY, fetch: f.fn }).secrets
+      .create({ secret: "x", allowedRecipient: { domain: "client.com" } })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(LinkPilotApiError);
+    expect(err.code).toBe("plan_required");
+    expect(err.status).toBe(403);
+    expect(err.needsUpgrade).toBe(true);
+    expect(err.upgradeUrl).toBe("https://uselinkpilot.com/pricing");
+    expect(err.isRetryable).toBe(false);
+  });
+
+  it("still knows pro_required, and pins the error code list", () => {
+    expect(API_ERROR_CODES).toEqual([
+      "unauthorized",
+      "disabled",
+      "invalid_request",
+      "not_found",
+      "conflict",
+      "plan_limit",
+      "pro_required",
+      "plan_required",
+      "rate_limited",
+      "internal_error",
+    ]);
+    expect(ERROR_STATUS.plan_required).toBe(403);
+    expect(ERROR_STATUS.pro_required).toBe(402);
+  });
+});
+
+describe("links: startAt on create and upsert", () => {
+  it("create sends start_at as an ISO string and passes the other fields through", async () => {
+    const f = fakeFetch(() => ({ status: 201, body: link({ start_at: "2027-01-04T09:00:00.000Z" }) }));
+    const out = await new LinkPilot({ apiKey: KEY, fetch: f.fn }).links.create({
+      url: "https://example.com",
+      slug: "launch",
+      tags: ["q4"],
+      startAt: new Date("2027-01-04T09:00:00Z"),
+    });
+    const req = f.calls[0];
+    expect(req.method).toBe("POST");
+    expect(req.body).toEqual({ url: "https://example.com", slug: "launch", tags: ["q4"], start_at: "2027-01-04T09:00:00.000Z" });
+    expect(out.start_at).toBe("2027-01-04T09:00:00.000Z");
+  });
+
+  it("create sends no start_at when it is omitted, and null when it is null", async () => {
+    const f = fakeFetch(() => ({ status: 201, body: link() }));
+    const c = new LinkPilot({ apiKey: KEY, fetch: f.fn });
+    await c.links.create({ url: "https://example.com" });
+    expect(f.calls[0].body).toEqual({ url: "https://example.com" });
+    await c.links.create({ url: "https://example.com", startAt: null });
+    expect(f.calls[1].body).toEqual({ url: "https://example.com", start_at: null });
+  });
+
+  it("upsert puts start_at in the PUT body: a time, null to go live now, absent to keep it", async () => {
+    const f = fakeFetch(() => ({ status: 200, body: link() }));
+    const c = new LinkPilot({ apiKey: KEY, fetch: f.fn });
+    await c.links.upsert("launch", { url: "https://e.com", startAt: "2027-01-04T09:00:00.000Z" });
+    await c.links.upsert("launch", { url: "https://e.com", startAt: null });
+    await c.links.upsert("launch", { url: "https://e.com" });
+    expect(f.calls.map((r) => r.method)).toEqual(["PUT", "PUT", "PUT"]);
+    expect(f.calls[0].body).toEqual({ url: "https://e.com", start_at: "2027-01-04T09:00:00.000Z" });
+    expect(f.calls[1].body).toEqual({ url: "https://e.com", start_at: null });
+    expect(f.calls[2].body).toEqual({ url: "https://e.com" });
+  });
+
+  it("refuses an invalid Date before any request", async () => {
+    const f = fakeFetch(() => ({ body: link() }));
+    const c = new LinkPilot({ apiKey: KEY, fetch: f.fn });
+    await expect(c.links.create({ url: "https://e.com", startAt: new Date("nope") })).rejects.toThrow(/Invalid date/);
+    await expect(c.links.upsert("a", { url: "https://e.com", startAt: new Date("nope") })).rejects.toThrow(/Invalid date/);
     expect(f.calls).toHaveLength(0);
   });
 });
