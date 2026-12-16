@@ -37,7 +37,8 @@ ciphertext, cannot read the secret, and cannot recover it. **If you lose the
 printed link, the secret is gone.**
 
 Options: `--ttl 2h` (also `30m`, `7d`, or plain seconds), `--passphrase`,
-`--no-burn` to allow more than one view, `--quiet` to print only the URL.
+`--max-views 3` (1 to 10, or `unlimited`; the default is one view),
+`--no-burn` (same as `--max-views unlimited`), `--quiet` to print only the URL.
 
 A `--passphrase` is normalized to Unicode NFKC before it is used, so the
 recipient can type it on a different keyboard or input method and still open
@@ -47,12 +48,82 @@ the secret. It is not trimmed or case-folded.
 URL=$(echo "$TOKEN" | linkpilot secret --ttl 30m --quiet)
 ```
 
+`linkpilot secrets create` is the same command as `linkpilot secret`.
+
+### Credential templates
+
+A template gives the recipient labelled fields, each with its own copy
+button, instead of one block of text. The fields are encrypted with the rest
+of the secret.
+
+```bash
+linkpilot secrets templates                  # ids and fields
+linkpilot secret --template website_login    # asks for each field, password hidden
+```
+
+Outside a terminal, pass the fields with `--field key=value`. Use `key=-`
+to pipe one value in, so it stays out of your shell history, and
+`--field-file key=path` for a file such as an SSH key:
+
+```bash
+echo "$DB_PASSWORD" | linkpilot secret --template database \
+  --field host=db.internal --field database=app --field user=svc --field password=-
+
+linkpilot secret --template ssh_key --field host=build.example.com \
+  --field user=deploy --field-file privateKey=./id_ed25519
+```
+
+### Opening a secret
+
+```bash
+linkpilot secrets reveal 'https://shrd.link/s/abcdefghij#k=…'
+```
+
+This decrypts on your machine and prints the secret. **It spends a view**, so
+it destroys a one-view secret. No API key is needed, and the key in the link
+is never sent. Quote the link so your shell does not treat `#` as a comment.
+
+If the sender limited the secret to an address or a domain, you are asked for
+your email address and then for the 6-digit code sent to it. Outside a
+terminal it takes two runs:
+
+```bash
+linkpilot secrets reveal "$LINK" --email ana@client.com
+# A code was sent to ana@client.com. … --challenge <id> --code <6-digit code>
+# (exit code 2)
+linkpilot secrets reveal "$LINK" --challenge <id> --code 123456
+```
+
+`--passphrase` opens a secret that has one; in a terminal you are asked.
+
 ## Short links
 
 ```bash
 linkpilot shorten https://example.com/launch --slug launch --tags campaign,q4
 linkpilot links
 ```
+
+`links upsert` creates the link with that slug, or updates it if your
+workspace already has it. It is the command to use for syncing links from
+another system or re-running an import. `--idempotency-key` makes a retry
+safe: the same key and request within 24 hours writes nothing new.
+
+```bash
+linkpilot links upsert spring-sale --url https://example.com/sale \
+  --tags campaign --idempotency-key "$(uuidgen)"
+```
+
+`links update <id>` changes only the fields you pass: `--url`, `--title`
+(`--title=` clears it), `--tags` (`--tags=` clears them), `--status
+active|paused`, `--expires-at <iso>|never` and `--start-at <iso>|now`.
+Before `--start-at`, visitors see a holding page instead of the redirect.
+
+```bash
+linkpilot links update 3f9c… --start-at 2027-01-04T09:00:00Z
+```
+
+`links upsert --start-at` also works. The API takes the start time only on
+an update, so the CLI sends it as a second request after the upsert.
 
 ## Authentication
 
@@ -72,10 +143,15 @@ Create a key at <https://uselinkpilot.com/app/api-keys>.
 
 | | |
 |---|---|
-| `secret [text]` | Create a secret link |
-| `shorten <url>` | Create a short link |
-| `links` / `secrets` | List them (secrets are metadata only) |
-| `revoke <id>` | Revoke a secret link |
+| `secrets create [text]` (or `secret`) | Create a secret link |
+| `secrets list` (or `secrets`) | List secret links, metadata only |
+| `secrets reveal <link>` | Open a secret link and print it |
+| `secrets revoke <id>` (or `revoke`) | Revoke a secret link |
+| `secrets templates` | List the credential templates |
+| `links create <url>` (or `shorten`) | Create a short link |
+| `links list` (or `links`) | List short links |
+| `links upsert <slug> --url <url>` | Create or update the link with this slug |
+| `links update <id>` | Change some fields of a link |
 | `login` / `logout` / `whoami` | Manage the stored key |
 
 `--json` on any command for machine-readable output.

@@ -58,6 +58,21 @@ export async function promptHidden(
   }
 }
 
+/** Prompt with echo, for answers that are not secret (an email address, a code). */
+export async function promptVisible(
+  question: string,
+  input: NodeJS.ReadStream = process.stdin,
+  output: NodeJS.WriteStream = process.stderr,
+): Promise<string> {
+  if (!input.isTTY) throw new Error("Cannot prompt: stdin is not a terminal.");
+  const rl = createInterface({ input, output, terminal: true });
+  try {
+    return await new Promise<string>((resolve) => rl.question(question, resolve));
+  } finally {
+    rl.close();
+  }
+}
+
 /**
  * Resolve the secret from, in order: stdin (if piped), the argument, or an
  * interactive hidden prompt.

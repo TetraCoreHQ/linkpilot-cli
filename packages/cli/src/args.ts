@@ -10,6 +10,8 @@ export interface ParsedArgs {
   command: string | null;
   positional: string[];
   flags: Record<string, string | boolean>;
+  /** Every value of a value flag, in order, for flags that may repeat (`--field a=1 --field b=2`). */
+  multi: Record<string, string[]>;
 }
 
 const KNOWN_BOOLEANS = new Set([
@@ -26,6 +28,10 @@ const KNOWN_BOOLEANS = new Set([
 
 export function parseArgs(argv: string[]): ParsedArgs {
   const flags: Record<string, string | boolean> = {};
+  const multi: Record<string, string[]> = {};
+  const pushMulti = (name: string, value: string) => {
+    (multi[name] ??= []).push(value);
+  };
   const positional: string[] = [];
   let sawTerminator = false;
 
@@ -47,6 +53,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     const eq = long.indexOf("=");
     if (eq >= 0) {
       flags[long.slice(0, eq)] = long.slice(eq + 1);
+      pushMulti(long.slice(0, eq), long.slice(eq + 1));
       continue;
     }
     if (KNOWN_BOOLEANS.has(long)) {
@@ -57,13 +64,14 @@ export function parseArgs(argv: string[]): ParsedArgs {
     const next = argv[i + 1];
     if (next !== undefined && !next.startsWith("-")) {
       flags[long] = next;
+      pushMulti(long, next);
       i++;
     } else {
       flags[long] = true;
     }
   }
 
-  return { command: positional.shift() ?? null, positional, flags };
+  return { command: positional.shift() ?? null, positional, flags, multi };
 }
 
 export function flagString(flags: ParsedArgs["flags"], name: string): string | undefined {
