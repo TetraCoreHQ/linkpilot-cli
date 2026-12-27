@@ -2,6 +2,11 @@
 
 Both packages share a version number.
 
+## 0.2.1 (2026-12-27)
+
+- README only: both packages now link to the developer docs at
+  https://uselinkpilot.com/developers. No code changes.
+
 ## 0.2.0 (unreleased, 2026-12-16)
 
 ### @uselinkpilot/sdk
