@@ -2,6 +2,8 @@
 
 Typed client for the [LinkPilot](https://uselinkpilot.com) API v1.
 
+Product: <https://uselinkpilot.com> · Docs and API reference: <https://uselinkpilot.com/developers>
+
 ```bash
 npm install @uselinkpilot/sdk
 ```

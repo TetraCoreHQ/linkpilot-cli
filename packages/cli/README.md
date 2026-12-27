@@ -3,6 +3,8 @@
 Create [LinkPilot](https://uselinkpilot.com) short links and end-to-end
 encrypted secret links from your terminal.
 
+Product: <https://uselinkpilot.com> · Docs and API reference: <https://uselinkpilot.com/developers>
+
 ```bash
 npm install -g linkpilot
 linkpilot login
